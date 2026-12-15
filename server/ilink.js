@@ -317,15 +317,35 @@ async function downloadMedia(media, label) {
   return file;
 }
 
+const MAX_MEDIA_NAME_BYTES = 255;
+
+function truncateUtf8(value, maxBytes) {
+  let byteLength = 0;
+  let end = 0;
+  for (const character of value) {
+    byteLength += Buffer.byteLength(character);
+    if (byteLength > maxBytes) break;
+    end += character.length;
+  }
+  return value.slice(0, end);
+}
+
 /** 入站文件名来自对端，只保留 basename，防止 `../` 写出 media 目录。 */
-export function safeMediaName(label) {
-  const base = path.basename(String(label || "")).replace(/[\/\\\0]/g, "_").slice(0, 120);
-  return base && base !== "." && base !== ".." ? base : "file";
+export function safeMediaName(label, maxBytes = MAX_MEDIA_NAME_BYTES) {
+  const base = path.basename(String(label || "")).replace(/[\/\\\0]/g, "_");
+  if (!base || base === "." || base === "..") return "file";
+  const extension = path.extname(base);
+  const stem = base.slice(0, base.length - extension.length);
+  const safeExtension = truncateUtf8(extension, maxBytes - 1);
+  const safeStem = truncateUtf8(stem, maxBytes - Buffer.byteLength(safeExtension));
+  return `${safeStem || "_"}${safeExtension}`;
 }
 
 export function mediaFilePath(mediaDir, label) {
   const dir = path.resolve(mediaDir);
-  const file = path.join(dir, `${Date.now()}-${safeMediaName(label)}`);
+  const prefix = `${Date.now()}-`;
+  const name = safeMediaName(label, MAX_MEDIA_NAME_BYTES - Buffer.byteLength(prefix));
+  const file = path.join(dir, `${prefix}${name}`);
   if (path.dirname(file) !== dir) throw new Error("非法文件名");
   return file;
 }
