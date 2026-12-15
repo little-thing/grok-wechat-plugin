@@ -14,6 +14,7 @@ import {
   listAccounts,
   loadState,
   localTokenList,
+  paths,
   peekInboxCount,
   rememberContext,
   resolveAccountForPeer,
@@ -101,8 +102,8 @@ async function fetchText(url, init, timeoutMs) {
   try {
     const res = await fetch(url, { ...init, signal: controller.signal });
     const text = await res.text();
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 400)}`);
-    return { text, headers: res.headers };
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}: ${text.slice(0, 400)}`), { httpStatus: res.status });
+    return { text, headers: res.headers, status: res.status };
   } finally {
     clearTimeout(timer);
   }
@@ -117,8 +118,8 @@ export async function apiGet(baseUrl, endpoint, timeoutMs = API_TIMEOUT_MS) {
   return JSON.parse(text);
 }
 
-export async function apiPost(baseUrl, endpoint, body, token, timeoutMs = API_TIMEOUT_MS) {
-  const { text } = await fetchText(
+function postResponse(baseUrl, endpoint, body, token, timeoutMs = API_TIMEOUT_MS) {
+  return fetchText(
     joinUrl(baseUrl, endpoint),
     {
       method: "POST",
@@ -127,6 +128,10 @@ export async function apiPost(baseUrl, endpoint, body, token, timeoutMs = API_TI
     },
     timeoutMs,
   );
+}
+
+export async function apiPost(baseUrl, endpoint, body, token, timeoutMs = API_TIMEOUT_MS) {
+  const { text } = await postResponse(baseUrl, endpoint, body, token, timeoutMs);
   return JSON.parse(text);
 }
 
@@ -423,6 +428,17 @@ export function toWeChatText(markdown) {
     .trim();
 }
 
+function logSendDiagnostic(event) {
+  try {
+    const home = paths().home;
+    if (!fs.existsSync(path.join(home, ".send-diagnostics"))) return;
+    const line = JSON.stringify({ time: new Date().toISOString(), ...event });
+    fs.appendFileSync(path.join(home, "send-diagnostics.jsonl"), `${line}\n`, { mode: 0o600 });
+  } catch {
+    return;
+  }
+}
+
 async function sendItem(account, to, item, contextToken) {
   const token = contextToken || contextFor(account, to);
   const body = {
@@ -436,7 +452,31 @@ async function sendItem(account, to, item, contextToken) {
       context_token: token || undefined,
     },
   };
-  const resp = await apiPost(account.baseUrl, "ilink/bot/sendmessage", body, account.token);
+  const started = Date.now();
+  const contextAt = account.contextTokens?.[to]?.at;
+  const diagnostic = {
+    client_id: body.msg.client_id,
+    item_type: item.type,
+    context_age_s: Number.isFinite(contextAt) ? Math.max(0, Math.floor((started - contextAt) / 1000)) : null,
+  };
+  let resp;
+  try {
+    const response = await postResponse(account.baseUrl, "ilink/bot/sendmessage", body, account.token);
+    diagnostic.http_status = response.status;
+    resp = JSON.parse(response.text);
+    diagnostic.outcome = "response";
+    diagnostic.ret = Number.isInteger(resp?.ret) ? resp.ret : null;
+    diagnostic.errcode = Number.isInteger(resp?.errcode) ? resp.errcode : null;
+    diagnostic.errmsg_present = Boolean(resp?.errmsg);
+  } catch (error) {
+    if (Number.isInteger(error?.httpStatus)) diagnostic.http_status = error.httpStatus;
+    diagnostic.outcome = error?.name === "AbortError" ? "timeout"
+      : error?.name === "SyntaxError" ? "invalid_json"
+      : error?.httpStatus ? "http_error" : "transport_error";
+    throw error;
+  } finally {
+    logSendDiagnostic({ ...diagnostic, elapsed_ms: Date.now() - started });
+  }
   const ret = resp.ret ?? 0;
   const errcode = resp.errcode ?? 0;
   if (ret !== 0 || errcode !== 0) {
